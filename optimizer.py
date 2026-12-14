@@ -39,19 +39,66 @@ def get_target_saturdays(year: int, month: int, excluded=None, extra=None, *, ba
     return _get_target_saturdays_base(year, month, excluded=excluded, extra=extra)
 
 
+def _target_month_info(saturdays: list[date]) -> tuple[tuple[int, int], int]:
+    """対象日リストから (対象年月, 対象月のカレンダー上の土曜日数) を返す
+
+    対象年月 = リスト内で最も多い年月（翌月の追加日などを除いた本来の月）
+    """
+    from collections import Counter
+    ty, tm = Counter((d.year, d.month) for d in saturdays).most_common(1)[0][0]
+    first = date(ty, tm, 1)
+    d = first + timedelta(days=(5 - first.weekday()) % 7)
+    n_month_sats = 0
+    while d.month == tm:
+        n_month_sats += 1
+        d += timedelta(days=7)
+    return (ty, tm), n_month_sats
+
+
+def _saturday_week_numbers(saturdays: list[date]) -> tuple[dict[date, int], int]:
+    """各対象日が「第何週（第何土曜）」かをカレンダー上の位置で返す
+
+    祝日・年末年始・除外設定で対象日リストから抜けた土曜日があっても
+    週番号がずれないよう、リスト内の順番ではなく日付から算出する。
+    （例: 2027/1/2 が年末年始で除外されても 1/9 は第2週のまま）
+
+    対象月以外の日付（翌月の追加日など）は、対象月の土曜日の続きとして
+    第(対象月の土曜日数+1)週, … と数える。
+
+    Returns: ({date: 週番号}, 最終週番号)
+    """
+    if not saturdays:
+        return {}, 0
+    target, n_month_sats = _target_month_info(saturdays)
+    extras = sorted(s for s in saturdays if (s.year, s.month) != target)
+    weeks = {}
+    for s in saturdays:
+        if (s.year, s.month) == target:
+            weeks[s] = (s.day - 1) // 7 + 1
+        else:
+            weeks[s] = n_month_sats + extras.index(s) + 1
+    return weeks, n_month_sats + len(extras)
+
+
 def get_clinic_dates(clinic: dict, saturdays: list[date]) -> list[date]:
-    """外勤先の頻度に応じた対象日を返す"""
+    """外勤先の頻度に応じた対象日を返す
+
+    隔週・第1週・最終週はカレンダー上の週番号（第n土曜）で判定する。
+    """
     freq = clinic.get("frequency", "weekly")
     if freq == "weekly":
         return saturdays
-    elif freq == "biweekly_odd":
-        return [s for i, s in enumerate(saturdays) if i % 2 == 0]
+    weeks, last_week = _saturday_week_numbers(saturdays)
+    if freq == "biweekly_odd":
+        return [s for s in saturdays if weeks[s] % 2 == 1]
     elif freq == "biweekly_even":
-        return [s for i, s in enumerate(saturdays) if i % 2 == 1]
+        return [s for s in saturdays if weeks[s] % 2 == 0]
     elif freq == "first_only":
-        return saturdays[:1] if saturdays else []
+        return [s for s in saturdays if weeks[s] == 1]
     elif freq == "last_only":
-        return saturdays[-1:] if saturdays else []
+        # 最終週 = カレンダー上の最終土曜（追加日がある場合はその最後の日）。
+        # 最終土曜が祝日等で対象外なら該当なし（前の週に繰り上げない）
+        return [s for s in saturdays if weeks[s] == last_week]
     elif freq == "irregular":
         return []  # 不定期: 日別設定で明示指定された日のみ
     else:
